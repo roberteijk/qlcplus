@@ -79,7 +79,7 @@ void MasterTimerPrivate::start()
     }
 
     /* Adjust system timer to operate on its minimum tick period */
-    m_systemTimerResolution = MIN(MAX(ptc.wPeriodMin, m_masterTimer->tick()), ptc.wPeriodMax);
+    m_systemTimerResolution = MIN(MAX(ptc.wPeriodMin, 1u), ptc.wPeriodMax);
     result = timeBeginPeriod(m_systemTimerResolution);
     if (result != TIMERR_NOERROR)
     {
