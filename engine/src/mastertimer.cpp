@@ -149,15 +149,14 @@ void MasterTimer::timerTick()
 
     QList<Universe *> universes = doc->inputOutputMap()->claimUniverses();
 
-    timerTickFunctions(universes);
+   timerTickFunctions(universes);
     timerTickDMXSources(universes);
+
+    emit tickReady();
 
     doc->inputOutputMap()->releaseUniverses();
 
     m_beatRequested = false;
-
-    //qDebug() << ">>>>>>>> MASTERTIMER TICK";
-    emit tickReady();
 }
 
 uint MasterTimer::frequency()
