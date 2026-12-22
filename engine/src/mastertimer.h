@@ -74,6 +74,10 @@ public:
     /** Get the length of one timer tick in milliseconds */
     static uint tick();
 
+    /** Append a line to qlcplus-stalls.log in the user's Documents folder
+     *  (stutter-diag). An empty source writes the session header. */
+    static void logStall(const QString &source, double ms);
+
 signals:
     void tickReady();
 
