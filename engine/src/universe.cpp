@@ -418,6 +418,10 @@ void Universe::run()
 
     qDebug() << "Universe thread started" << id();
 
+    /* stutter-diag: run the output thread at the highest priority */
+    QThread::currentThread()->setPriority(QThread::TimeCriticalPriority);
+    QElapsedTimer processTimer;
+
     while (m_running)
     {
         if (m_semaphore.tryAcquire(1, timeout) == false)
@@ -435,7 +439,16 @@ void Universe::run()
         if (elapsedMs == 0)
             elapsedMs = 1;
 
+        /* stutter-diag: log output passes that come late or take too long */
+        if (elapsedMs > MasterTimer::tick() + 5)
+            MasterTimer::logStall(QString("universe %1: output late, interval").arg(id() + 1), double(elapsedNs) / 1000000.0);
+
+        processTimer.start();
         processFaders(elapsedMs);
+
+        const double processMs = double(processTimer.nsecsElapsed()) / 1000000.0;
+        if (processMs > 5.0)
+            MasterTimer::logStall(QString("universe %1: output took").arg(id() + 1), processMs);
     }
 
     qDebug() << "Universe thread stopped" << id();
