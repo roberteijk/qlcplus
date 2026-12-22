@@ -21,6 +21,11 @@
 #include <QDebug>
 #include <QSettings>
 #include <QMutexLocker>
+#include <QStandardPaths>
+#include <QElapsedTimer>
+#include <QDateTime>
+#include <QFile>
+#include <QDir>
 
 #if defined(WIN32) || defined(Q_OS_WIN)
 #   include "mastertimer-win32.h"
@@ -87,9 +92,32 @@ MasterTimer::~MasterTimer()
     d_ptr = NULL;
 }
 
+void MasterTimer::logStall(const QString &source, double ms)
+{
+    static QMutex logMutex;
+    QMutexLocker locker(&logMutex);
+
+    const QString path = QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+                             .filePath("qlcplus-stalls.log");
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text) == false)
+        return;
+
+    const QString now = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz");
+    QString line;
+    if (source.isEmpty())
+        line = QString("=== %1  stutter-diag 1.1.0 started, tick %2 ms (%3 Hz) ===\n")
+                   .arg(now).arg(s_tick).arg(s_frequency);
+    else
+        line = ms < 0 ? QString("%1  %2\n").arg(now, source)
+                      : QString("%1  %2 %3 ms\n").arg(now, source).arg(ms, 0, 'f', 1);
+    file.write(line.toUtf8());
+}
+
 void MasterTimer::start()
 {
     Q_ASSERT(d_ptr != NULL);
+    logStall(QString(), 0);
     d_ptr->start();
 }
 
@@ -112,6 +140,20 @@ void MasterTimer::timerTick()
     Doc *doc = qobject_cast<Doc*> (parent());
     Q_ASSERT(doc != NULL);
 
+    /* stutter-diag: log ticks that start late or take too long */
+    static QElapsedTimer tickClock;
+    static qint64 lastStartNs = -1;
+    if (tickClock.isValid() == false)
+        tickClock.start();
+    const qint64 tickStartNs = tickClock.nsecsElapsed();
+    if (lastStartNs >= 0)
+    {
+        const double intervalMs = double(tickStartNs - lastStartNs) / 1000000.0;
+        if (intervalMs > double(s_tick) + 5.0)
+            logStall("engine: tick started late, interval", intervalMs);
+    }
+    lastStartNs = tickStartNs;
+
 #ifdef DEBUG_MASTERTIMER
     qDebug() << "[MasterTimer] *********** tick:" << ticksCount++ << "**********";
 #endif
@@ -133,6 +175,16 @@ void MasterTimer::timerTick()
                 m_lastBeatOffset = elapsedTime - m_beatTimeDuration;
                 m_beatTimer.restart();
 
+                /* stutter-diag: log beats that deviate more than one tick + 5 ms */
+                static qint64 lastBeatNs = -1;
+                if (lastBeatNs >= 0)
+                {
+                    const double beatMs = double(tickStartNs - lastBeatNs) / 1000000.0;
+                    if (qAbs(beatMs - double(m_beatTimeDuration)) > double(s_tick) + 5.0)
+                        logStall(QString("beat: interval (expected %1 ms)").arg(m_beatTimeDuration), beatMs);
+                }
+                lastBeatNs = tickStartNs;
+
                 // inform the listening classes that a beat is happening
                 emit beat();
             }
@@ -152,12 +204,19 @@ void MasterTimer::timerTick()
     timerTickFunctions(universes);
     timerTickDMXSources(universes);
 
+    /* Wake up the universe output threads directly from this thread, while
+     * the universes are still claimed (so none can be deleted meanwhile).
+     * A queued connection would route every tick through the GUI event loop,
+     * so any GUI stall would freeze the output and then make it jump ahead. */
+    emit tickReady();
+
     doc->inputOutputMap()->releaseUniverses();
 
     m_beatRequested = false;
 
-    //qDebug() << ">>>>>>>> MASTERTIMER TICK";
-    emit tickReady();
+    const double tickMs = double(tickClock.nsecsElapsed() - tickStartNs) / 1000000.0;
+    if (tickMs > 5.0)
+        logStall("engine: tick took", tickMs);
 }
 
 uint MasterTimer::frequency()
@@ -368,6 +427,7 @@ void MasterTimer::setBeatSourceType(MasterTimer::BeatsSourceType type)
     m_beatTimeDuration = 60000 / m_currentBPM;
     m_beatTimer.restart();
 
+    logStall(QString("beat source: changed from %1 to %2, beat clock restarted").arg(int(m_beatSourceType)).arg(int(type)), -1);
     m_beatSourceType = type;
 }
 
@@ -380,6 +440,8 @@ void MasterTimer::requestBpmNumber(int bpm)
 {
     if (bpm == m_currentBPM)
         return;
+
+    logStall(QString("bpm: changed from %1 to %2, beat clock restarted").arg(m_currentBPM).arg(bpm), -1);
 
     m_currentBPM = bpm;
     m_beatTimeDuration = 60000 / m_currentBPM;
