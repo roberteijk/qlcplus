@@ -20,6 +20,7 @@
 */
 
 #include <QElapsedTimer>
+#include <QHash>
 #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
 #include <QRandomGenerator>
 #endif
@@ -302,6 +303,17 @@ int ChaserRunner::runningStepsNumber() const
     return m_runnerSteps.count();
 }
 
+/* stutter-diag: real start time of each running step */
+static QElapsedTimer s_stepClock;
+static QHash<const ChaserRunnerStep*, qint64> s_stepStartNs;
+
+static void diagStepStarted(const ChaserRunnerStep *step)
+{
+    if (s_stepClock.isValid() == false)
+        s_stepClock.start();
+    s_stepStartNs[step] = s_stepClock.nsecsElapsed();
+}
+
 ChaserRunnerStep *ChaserRunner::currentRunningStep() const
 {
     if (m_runnerSteps.count() > 0)
@@ -565,6 +577,7 @@ void ChaserRunner::startNewStep(int index, MasterTimer *timer, qreal mIntensity,
         return;
 
     ChaserRunnerStep *newStep = new ChaserRunnerStep();
+    diagStepStarted(newStep);
     newStep->m_index = index;
     newStep->m_function = func;
     newStep->m_masterIntensity = mIntensity;
@@ -896,6 +909,18 @@ bool ChaserRunner::write(MasterTimer *timer, QList<Universe *> universes)
 
         if (stepDone)
         {
+            /* stutter-diag: log steps whose real length deviates more than one tick + 5 ms */
+            if (s_stepStartNs.contains(step) && step->m_duration != 0)
+            {
+                const double realMs = double(s_stepClock.nsecsElapsed() - s_stepStartNs.take(step)) / 1000000.0;
+                const double expectedMs = m_chaser->tempoType() == Function::Beats
+                        ? double(step->m_duration) * timer->beatTimeDuration() / 1000.0
+                        : double(step->m_duration);
+                if (qAbs(realMs - expectedMs) > double(MasterTimer::tick()) + 5.0)
+                    MasterTimer::logStall(QString("chaser '%1': step lasted (expected %2 ms)")
+                                          .arg(m_chaser->name()).arg(expectedMs, 0, 'f', 1), realMs);
+            }
+
             if (m_chaser->tempoType() == Function::Beats)
                 nextBeatStart = step->m_beatStart + step->m_duration;
             else if (step->m_duration != 0)
