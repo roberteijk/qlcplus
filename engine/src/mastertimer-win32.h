@@ -21,6 +21,8 @@
 #ifndef MASTERTIMER_PRIVATE_H
 #define MASTERTIMER_PRIVATE_H
 
+#include <atomic>
+#include <thread>
 #include <Windows.h>
 
 class MasterTimer;
@@ -29,6 +31,11 @@ class MasterTimer;
  * @{
  */
 
+/**
+ * stutter-diag: the MasterTimer runs on its own time-critical thread, woken by
+ * a high-resolution waitable timer at absolute deadlines, instead of a timer
+ * queue callback on the shared Windows thread pool.
+ */
 class MasterTimerPrivate final
 {
 public:
@@ -42,10 +49,13 @@ public:
     void timerTick();
 
 private:
+    void run();
+
+private:
     MasterTimer* m_masterTimer;
     UINT m_systemTimerResolution;
-    HANDLE m_phTimer;
-    bool m_run;
+    std::thread m_thread;
+    std::atomic<bool> m_run;
 };
 
 /** @} */
