@@ -1,4 +1,4 @@
-﻿/*
+/*
   Q Light Controller Plus
   mastertimer-win32.cpp
 
@@ -31,20 +31,9 @@
 #include "mastertimer.h"
 #include "qlcmacros.h"
 
-/****************************************************************************
- * Timer callback
- ****************************************************************************/
-extern "C"
-{
-    void CALLBACK masterTimerWin32Callback(PVOID lpParameter, BOOLEAN TimerOrWaitFired)
-    {
-        Q_UNUSED(TimerOrWaitFired);
-
-        MasterTimerPrivate* mtp = (MasterTimerPrivate*) lpParameter;
-        Q_ASSERT(mtp != NULL);
-        mtp->timerTick();
-    }
-}
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 /****************************************************************************
  * MasterTimerPrivate
@@ -53,7 +42,6 @@ extern "C"
 MasterTimerPrivate::MasterTimerPrivate(MasterTimer* masterTimer)
     : m_masterTimer(masterTimer)
     , m_systemTimerResolution(0)
-    , m_phTimer(NULL)
     , m_run(false)
 {
     Q_ASSERT(masterTimer != NULL);
@@ -69,40 +57,24 @@ void MasterTimerPrivate::start()
     if (m_run == true)
         return;
 
-    /* Find out the smallest possible timer tick in milliseconds */
+    /* Ask Windows for its finest timer resolution (normally 1 ms) */
     TIMECAPS ptc;
-    MMRESULT result = timeGetDevCaps(&ptc, sizeof(TIMECAPS));
-    if (result != TIMERR_NOERROR)
+    if (timeGetDevCaps(&ptc, sizeof(TIMECAPS)) == TIMERR_NOERROR)
+    {
+        m_systemTimerResolution = MIN(MAX(ptc.wPeriodMin, 1u), ptc.wPeriodMax);
+        if (timeBeginPeriod(m_systemTimerResolution) != TIMERR_NOERROR)
+        {
+            qWarning() << Q_FUNC_INFO << "Unable to adjust system timer resolution.";
+            m_systemTimerResolution = 0;
+        }
+    }
+    else
     {
         qWarning() << Q_FUNC_INFO << "Unable to query system timer resolution.";
-        return;
-    }
-
-    /* Adjust system timer to operate on its minimum tick period */
-    m_systemTimerResolution = MIN(MAX(ptc.wPeriodMin, 1u), ptc.wPeriodMax);
-    result = timeBeginPeriod(m_systemTimerResolution);
-    if (result != TIMERR_NOERROR)
-    {
-        qWarning() << Q_FUNC_INFO << "Unable to adjust system timer resolution.";
-        return;
-    }
-
-    BOOL ok = CreateTimerQueueTimer(&m_phTimer,
-                                    NULL,
-                                    (WAITORTIMERCALLBACK) masterTimerWin32Callback,
-                                    this,
-                                    0,
-                                    m_masterTimer->tick(),
-                                    WT_EXECUTELONGFUNCTION);
-    if (!ok)
-    {
-        qWarning() << Q_FUNC_INFO << "Unable to create a timer:" << GetLastError();
-        timeEndPeriod(m_systemTimerResolution);
-        m_systemTimerResolution = 0;
-        return;
     }
 
     m_run = true;
+    m_thread = std::thread(&MasterTimerPrivate::run, this);
 }
 
 void MasterTimerPrivate::stop()
@@ -110,13 +82,13 @@ void MasterTimerPrivate::stop()
     if (m_run == false)
         return;
 
-    // Destroy the timer and wait for it to complete its last firing (if applicable)
-    if (DeleteTimerQueueTimer(NULL, m_phTimer, INVALID_HANDLE_VALUE))
-        timeEndPeriod(m_systemTimerResolution);
-
-    m_systemTimerResolution = 0;
-    m_phTimer = NULL;
     m_run = false;
+    if (m_thread.joinable())
+        m_thread.join();
+
+    if (m_systemTimerResolution != 0)
+        timeEndPeriod(m_systemTimerResolution);
+    m_systemTimerResolution = 0;
 }
 
 bool MasterTimerPrivate::isRunning() const
@@ -127,4 +99,63 @@ bool MasterTimerPrivate::isRunning() const
 void MasterTimerPrivate::timerTick()
 {
     m_masterTimer->timerTick();
+}
+
+void MasterTimerPrivate::run()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    /* High-resolution waitable timer (Windows 10 1803 and later), with a
+     * fallback to a normal waitable timer on older systems */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer == NULL)
+        timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+
+    const LONGLONG tickCounts = frequency.QuadPart * LONGLONG(m_masterTimer->tick()) / 1000;
+    LONGLONG nextTick = now.QuadPart + tickCounts;
+
+    while (m_run)
+    {
+        /* Sleep until the absolute deadline of the next tick */
+        QueryPerformanceCounter(&now);
+        const LONGLONG remaining = nextTick - now.QuadPart;
+        if (remaining > 0)
+        {
+            if (timer != NULL)
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = -((remaining * 10000000LL) / frequency.QuadPart); // relative, 100 ns units
+                if (due.QuadPart == 0)
+                    due.QuadPart = -1;
+                if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+                    WaitForSingleObject(timer, INFINITE);
+                else
+                    Sleep(DWORD((remaining * 1000) / frequency.QuadPart));
+            }
+            else
+            {
+                Sleep(DWORD((remaining * 1000) / frequency.QuadPart));
+            }
+        }
+
+        if (m_run == false)
+            break;
+
+        m_masterTimer->timerTick();
+
+        /* Keep a fixed grid of deadlines. If we fell more than one tick
+         * behind, don't fire a burst of catch-up ticks: restart the grid. */
+        nextTick += tickCounts;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - nextTick > tickCounts)
+            nextTick = now.QuadPart + tickCounts;
+    }
+
+    if (timer != NULL)
+        CloseHandle(timer);
 }
