@@ -440,14 +440,14 @@ void Universe::run()
             elapsedMs = 1;
 
         /* stutter-diag: log output passes that come late or take too long */
-        if (elapsedMs > 3 * MasterTimer::tick())
+        if (elapsedMs > 2 * MasterTimer::tick())
             MasterTimer::logStall(QString("universe %1: output late, interval").arg(id() + 1), double(elapsedNs) / 1000000.0);
 
         processTimer.start();
         processFaders(elapsedMs);
 
         const double processMs = double(processTimer.nsecsElapsed()) / 1000000.0;
-        if (processMs > double(MasterTimer::tick()))
+        if (processMs > 5.0)
             MasterTimer::logStall(QString("universe %1: output took").arg(id() + 1), processMs);
     }
 

@@ -26,6 +26,8 @@
 #include <QDateTime>
 #include <QFile>
 #include <QDir>
+#include <chrono>
+#include <cmath>
 
 #if defined(WIN32) || defined(Q_OS_WIN)
 #   include "mastertimer-win32.h"
@@ -71,6 +73,8 @@ MasterTimer::MasterTimer(Doc* doc)
     , m_beatTimeDuration(500)
     , m_beatRequested(false)
     , m_lastBeatOffset(0)
+    , m_lastBeatSteadyNs(-1)
+    , m_pendingTapNs(-1)
 {
     Q_ASSERT(doc != NULL);
     Q_ASSERT(d_ptr != NULL);
@@ -92,6 +96,17 @@ MasterTimer::~MasterTimer()
     d_ptr = NULL;
 }
 
+static qint64 steadyNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void MasterTimer::tapBeatPhase()
+{
+    m_pendingTapNs.store(steadyNowNs());
+}
+
 void MasterTimer::logStall(const QString &source, double ms)
 {
     static QMutex logMutex;
@@ -106,10 +121,11 @@ void MasterTimer::logStall(const QString &source, double ms)
     const QString now = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz");
     QString line;
     if (source.isEmpty())
-        line = QString("=== %1  stutter-diag 1.0.0 started, tick %2 ms (%3 Hz) ===\n")
+        line = QString("=== %1  stutter-diag 1.2.0 started, tick %2 ms (%3 Hz) ===\n")
                    .arg(now).arg(s_tick).arg(s_frequency);
     else
-        line = QString("%1  %2 %3 ms\n").arg(now, source).arg(ms, 0, 'f', 1);
+        line = ms < 0 ? QString("%1  %2\n").arg(now, source)
+                      : QString("%1  %2 %3 ms\n").arg(now, source).arg(ms, 0, 'f', 1);
     file.write(line.toUtf8());
 }
 
@@ -148,7 +164,7 @@ void MasterTimer::timerTick()
     if (lastStartNs >= 0)
     {
         const double intervalMs = double(tickStartNs - lastStartNs) / 1000000.0;
-        if (intervalMs > 3.0 * s_tick)
+        if (intervalMs > double(s_tick) + 5.0)
             logStall("engine: tick started late, interval", intervalMs);
     }
     lastStartNs = tickStartNs;
@@ -161,6 +177,25 @@ void MasterTimer::timerTick()
     {
         case Internal:
         {
+            /* stutter-diag: nudge the beat phase towards the last tap */
+            const qint64 tapNs = m_pendingTapNs.exchange(-1);
+            if (tapNs >= 0 && m_lastBeatSteadyNs >= 0 && m_beatTimeDuration > 0)
+            {
+                const double beatMs = double(m_beatTimeDuration);
+                double phaseMs = std::fmod(double(tapNs - m_lastBeatSteadyNs) / 1000000.0, beatMs);
+                if (phaseMs < 0)
+                    phaseMs += beatMs;
+
+                // tap just after our beat: our beat is early, so delay the next one.
+                // tap just before our beat: our beat is late, so bring the next one forward.
+                double errorMs = phaseMs < beatMs / 2.0 ? -phaseMs : beatMs - phaseMs;
+                double correctionMs = qBound(-beatMs / 8.0, errorMs * 0.3, beatMs / 8.0);
+
+                m_lastBeatOffset += qRound(correctionMs);
+                if (qAbs(correctionMs) > 10.0)
+                    logStall("beat: phase nudged towards tap by", correctionMs);
+            }
+
             int elapsedTime = qRound((double)m_beatTimer.nsecsElapsed() / 1000000) + m_lastBeatOffset;
             //qDebug() << "Elapsed beat:" << elapsedTime;
             if (elapsedTime >= m_beatTimeDuration)
@@ -173,6 +208,17 @@ void MasterTimer::timerTick()
                 //qDebug() << "Elapsed:" << elapsedTime << ", delta:" << elapsedTime - m_beatTimeDuration;
                 m_lastBeatOffset = elapsedTime - m_beatTimeDuration;
                 m_beatTimer.restart();
+                m_lastBeatSteadyNs = steadyNowNs();
+
+                /* stutter-diag: log beats that deviate more than one tick + 5 ms */
+                static qint64 lastBeatNs = -1;
+                if (lastBeatNs >= 0)
+                {
+                    const double beatMs = double(tickStartNs - lastBeatNs) / 1000000.0;
+                    if (qAbs(beatMs - double(m_beatTimeDuration)) > double(s_tick) + 5.0)
+                        logStall(QString("beat: interval (expected %1 ms)").arg(m_beatTimeDuration), beatMs);
+                }
+                lastBeatNs = tickStartNs;
 
                 // inform the listening classes that a beat is happening
                 emit beat();
@@ -204,7 +250,7 @@ void MasterTimer::timerTick()
     m_beatRequested = false;
 
     const double tickMs = double(tickClock.nsecsElapsed() - tickStartNs) / 1000000.0;
-    if (tickMs > double(s_tick))
+    if (tickMs > 5.0)
         logStall("engine: tick took", tickMs);
 }
 
@@ -416,6 +462,7 @@ void MasterTimer::setBeatSourceType(MasterTimer::BeatsSourceType type)
     m_beatTimeDuration = 60000 / m_currentBPM;
     m_beatTimer.restart();
 
+    logStall(QString("beat source: changed from %1 to %2, beat clock restarted").arg(int(m_beatSourceType)).arg(int(type)), -1);
     m_beatSourceType = type;
 }
 
@@ -429,9 +476,13 @@ void MasterTimer::requestBpmNumber(int bpm)
     if (bpm == m_currentBPM)
         return;
 
+    logStall(QString("bpm: changed from %1 to %2, beat phase kept").arg(m_currentBPM).arg(bpm), -1);
+
+    /* stutter-diag: only change the beat length. Restarting the beat clock here
+     * threw away the time since the last beat, so every BPM change delayed the
+     * next beat by up to a whole beat. */
     m_currentBPM = bpm;
     m_beatTimeDuration = 60000 / m_currentBPM;
-    m_beatTimer.restart();
 
     emit bpmNumberChanged(bpm);
 }
