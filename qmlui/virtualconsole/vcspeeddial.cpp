@@ -28,6 +28,7 @@
 #include "doc.h"
 #include "qlcmacros.h"
 #include "inputoutputmap.h"
+#include "mastertimer.h"
 #include "vcspeeddial.h"
 #include "vcspeeddialpreset.h"
 #include "tardis.h"
@@ -569,6 +570,10 @@ int VCSpeedDial::tapTimeValue() const
 void VCSpeedDial::tap()
 {
     qint64 currTime = QDateTime::currentMSecsSinceEpoch();
+
+    /* stutter-diag: a tap on a BPM-controlling dial also keeps the beat in phase */
+    if (m_controlBPM)
+        m_doc->masterTimer()->tapBeatPhase();
 
     if (m_lastTap != 0 && currTime - m_lastTap < 1500)
     {
