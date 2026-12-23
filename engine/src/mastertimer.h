@@ -74,11 +74,6 @@ public:
     /** Get the length of one timer tick in milliseconds */
     static uint tick();
 
-    /** Append a line to qlcplus-stalls.log in the user's Documents folder
-     *  (stutter-diag). An empty source writes the session header,
-     *  a negative ms value writes the line without a number. */
-    static void logStall(const QString &source, double ms);
-
 signals:
     void tickReady();
 
@@ -200,7 +195,7 @@ public:
      *  otherwise informs MasterTimer about how many $bpm have been detected by an external generator */
     void requestBpmNumber(int bpm);
 
-    /** stutter-diag: register a tap at this moment. Thread safe.
+    /** Register a tap at this moment. Thread safe.
      *  The next tick nudges the beat phase towards the tap, without
      *  restarting the beat clock. */
     void tapBeatPhase();
@@ -253,7 +248,7 @@ private:
     QElapsedTimer m_beatTimer;
     /** Time offset in milliseconds when the last beat occurred */
     int m_lastBeatOffset;
-    /** stutter-diag: steady-clock time (ns) of the last beat and of a pending tap */
+    /** Steady-clock time (ns) of the last beat and of a pending tap */
     qint64 m_lastBeatSteadyNs;
     std::atomic<qint64> m_pendingTapNs;
 };
